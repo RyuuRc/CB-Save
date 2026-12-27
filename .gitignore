@@ -6,3 +6,6 @@ history.db-journal
 history.db-wal
 history.db-shm
 .env
+CB-Save.spec
+dist/
+build/

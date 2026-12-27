@@ -20,7 +20,7 @@ SENSITIVE_RE = re.compile(
 )
 
 
-def classify_text(text: str) -> tuple[str, bool]:
+def classify(text: str) -> tuple[str, bool]:
     """Return (tag, is_sensitive) for a copied text string."""
     stripped = text.strip()
     if not stripped:
