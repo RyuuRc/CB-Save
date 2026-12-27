@@ -4,7 +4,7 @@ from pynput import keyboard
 from PyQt5.QtCore import QDir, QLockFile, QObject, QTimer, pyqtSignal
 from PyQt5.QtGui import QIcon
 from PyQt5.QtWidgets import QAction, QApplication, QMenu, QStyle, QSystemTrayIcon
-
+from splash import StartupSplash
 from db import ClipboardDB
 from paths import find_logo
 from tagger import classify
@@ -44,7 +44,11 @@ class CBSave:
         self._kb_controller = keyboard.Controller()
 
         # UI
-        self.popup = ClipboardPopup(db=self.db, on_copy=self.copy_and_paste)
+        self.popup = ClipboardPopup(
+        db=self.db,
+        on_copy=self.copy_and_paste,
+        on_quit=self.quit,
+        )
 
         # Thread-safe hotkey bridge
         self.bridge = HotkeyBridge()
@@ -141,8 +145,19 @@ class CBSave:
         self.app.quit()
 
     def run(self) -> int:
-        self.popup.show_and_focus()
+        # Close PyInstaller native splash screen once PyQt5 is ready
+        if getattr(sys, "frozen", False):
+            try:
+                import pyi_splash # type: ignore
+                pyi_splash.update_text("Ready")
+                pyi_splash.close()
+            except ImportError:
+                pass
+
+        self.splash = StartupSplash(duration_ms=650)
+        self.splash.play(on_finished=self.popup.show_and_focus)
         return self.app.exec_()
+    
 
 
 if __name__ == "__main__":

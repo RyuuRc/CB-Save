@@ -9,3 +9,4 @@ history.db-shm
 CB-Save.spec
 dist/
 build/
+win_hotkey.py

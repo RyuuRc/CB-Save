@@ -36,10 +36,13 @@ class ClipboardPopup(QWidget):
         self,
         db: ClipboardDB,
         on_copy: Callable[[str, str], None],
+        on_quit: Callable[[], None],
     ) -> None:
         super().__init__()
+        self._drag_pos = None
         self.db = db
         self.on_copy = on_copy
+        self.on_quit = on_quit
         self.active_filter = "All"
         self.filter_buttons: dict[str, QPushButton] = {}
 
@@ -51,7 +54,7 @@ class ClipboardPopup(QWidget):
 
         self.setWindowTitle("CB-Save")
         self.setWindowFlags(
-            Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint
+        Qt.Window | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint
         )
         self.setFixedSize(640, 520)
         self._build_ui()
@@ -132,9 +135,14 @@ class ClipboardPopup(QWidget):
         copy_btn.setObjectName("primaryBtn")
         copy_btn.clicked.connect(self._select_current)
 
+        quit_btn = QPushButton("Quit")
+        quit_btn.clicked.connect(self.on_quit)
+
+        
         actions.addWidget(pin_btn)
         actions.addWidget(del_btn)
         actions.addWidget(clear_btn)
+        actions.addWidget(quit_btn)
         actions.addStretch()
         actions.addWidget(copy_btn)
         root.addLayout(actions)
@@ -298,6 +306,20 @@ class ClipboardPopup(QWidget):
         if event.type() == QEvent.ActivationChange and not self.isActiveWindow():
             self.hide()
         super().changeEvent(event)
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.LeftButton:
+            self._drag_pos = event.globalPos() - self.frameGeometry().topLeft()
+            event.accept()
+
+    def mouseMoveEvent(self, event) -> None:
+        if self._drag_pos is not None and event.buttons() & Qt.LeftButton:
+            self.move(event.globalPos() - self._drag_pos)
+            event.accept()
+
+    def mouseReleaseEvent(self, event) -> None:
+        self._drag_pos = None
+        event.accept()
 
     def keyPressEvent(self, event) -> None:
         key = event.key()
