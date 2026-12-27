@@ -1,7 +1,7 @@
 import time
 from typing import Callable
 
-from PyQt5.QtCore import QEvent, Qt
+from PyQt5.QtCore import QEvent, QTimer, Qt
 from PyQt5.QtGui import QColor, QCursor, QFont, QGuiApplication, QPixmap
 from PyQt5.QtWidgets import (
     QHBoxLayout,
@@ -43,6 +43,12 @@ class ClipboardPopup(QWidget):
         self.active_filter = "All"
         self.filter_buttons: dict[str, QPushButton] = {}
 
+        # Debounce search queries so fast typing doesn't hammer SQLite
+        self._search_timer = QTimer(self)
+        self._search_timer.setSingleShot(True)
+        self._search_timer.setInterval(80)
+        self._search_timer.timeout.connect(self.refresh_list)
+
         self.setWindowTitle("CB-Save")
         self.setWindowFlags(
             Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint
@@ -79,10 +85,10 @@ class ClipboardPopup(QWidget):
         header.addWidget(hint)
         root.addLayout(header)
 
-        # Search
+        # Search (debounced)
         self.search_input = QLineEdit()
         self.search_input.setPlaceholderText("Search clipboard history... (Ctrl+1..8 filters)")
-        self.search_input.textChanged.connect(self.refresh_list)
+        self.search_input.textChanged.connect(self._search_timer.start)
         root.addWidget(self.search_input)
 
         # Filter pills
@@ -184,6 +190,8 @@ class ClipboardPopup(QWidget):
 
     def refresh_list(self) -> None:
         current_row = self.list_widget.currentRow()
+        # Temporarily block signals so repopulating doesn't trigger 200 lazy DB reads
+        self.list_widget.blockSignals(True)
         self.list_widget.clear()
         now = time.time()
         rows = self.db.get_clips(
@@ -199,19 +207,23 @@ class ClipboardPopup(QWidget):
                 mins = max(1, (remaining + 59) // 60)
                 preview_text = f"••••••••••••  (expires in {mins}m)"
             else:
-                single_line = " ".join(row["content"].splitlines()).strip()
+                single_line = " ".join(row["snippet"].splitlines()).strip()
                 preview_text = single_line[:95] + ("…" if len(single_line) > 95 else "")
 
             item = QListWidgetItem(f"{pin_prefix}[{tag}]  {preview_text}")
             item.setForeground(QColor(TAG_COLORS.get(tag, "#ced4da")))
-            item.setData(Qt.UserRole, (row["id"], tag, bool(row["pinned"]), row["content"]))
+            # Store only metadata — full content is fetched lazily from SQLite
+            item.setData(Qt.UserRole, (row["id"], tag, bool(row["pinned"])))
             if tag != "Secret":
-                item.setToolTip(row["content"][:1000])
+                item.setToolTip(row["snippet"])
             self.list_widget.addItem(item)
+
+        self.list_widget.blockSignals(False)
 
         if self.list_widget.count() > 0:
             target = max(0, min(current_row, self.list_widget.count() - 1))
             self.list_widget.setCurrentRow(target)
+            self._update_preview(self.list_widget.currentItem())
         else:
             self.preview.clear()
 
@@ -219,17 +231,21 @@ class ClipboardPopup(QWidget):
         if not current:
             self.preview.clear()
             return
-        _, tag, _, content = current.data(Qt.UserRole)
+        clip_id, tag, _ = current.data(Qt.UserRole)
         if tag == "Secret":
             self.preview.setPlainText("[Hidden secret — press Enter to paste]")
+            return
+        result = self.db.get_content(clip_id)
+        if result:
+            self.preview.setPlainText(result[0][:3000])
         else:
-            self.preview.setPlainText(content[:3000])
+            self.preview.clear()
 
     def _select_current(self) -> None:
         item = self.list_widget.currentItem()
         if not item:
             return
-        clip_id, tag, _, _ = item.data(Qt.UserRole)
+        clip_id, _, _ = item.data(Qt.UserRole)
         result = self.db.get_content(clip_id)
         if not result:
             self.refresh_list()
@@ -242,7 +258,7 @@ class ClipboardPopup(QWidget):
         item = self.list_widget.currentItem()
         if not item:
             return
-        clip_id, _, _, _ = item.data(Qt.UserRole)
+        clip_id, _, _ = item.data(Qt.UserRole)
         self.db.toggle_pin(clip_id)
         self.refresh_list()
 
@@ -251,10 +267,10 @@ class ClipboardPopup(QWidget):
         if not item:
             return
         row = self.list_widget.currentRow()
-        clip_id, _, _, _ = item.data(Qt.UserRole)
+        clip_id, _, _ = item.data(Qt.UserRole)
         deleted = self.db.delete_clip(clip_id, force_pinned=force_pinned)
         if not deleted:
-            return  # Pinned clip protected; use Shift+Delete to force
+            return
         self.refresh_list()
         if self.list_widget.count() > 0:
             self.list_widget.setCurrentRow(min(row, self.list_widget.count() - 1))
@@ -265,7 +281,6 @@ class ClipboardPopup(QWidget):
 
     def show_and_focus(self) -> None:
         self.refresh_list()
-        # Cursor-aware monitor placement
         cursor_pos = QCursor.pos()
         screen = QGuiApplication.screenAt(cursor_pos) or QGuiApplication.primaryScreen()
         geo = screen.availableGeometry()

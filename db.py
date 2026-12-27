@@ -7,11 +7,13 @@ from paths import DB_PATH
 
 SECRET_TTL_SECONDS = 600   # 10 minutes
 MAX_UNPINNED_CLIPS = 1000
+PRUNE_EVERY_INSERTS = 25
 
 
 class ClipboardDB:
     def __init__(self, db_path: Path = DB_PATH) -> None:
         self.db_path = db_path
+        self._insert_count = 0
         self.conn = sqlite3.connect(self.db_path, timeout=5.0)
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA journal_mode=WAL;")
@@ -44,7 +46,6 @@ class ClipboardDB:
         now = time.time()
         expires_at = now + SECRET_TTL_SECONDS if tag == "Secret" else None
 
-        # Deduplicate: bump timestamp if already stored
         self.conn.execute(
             """
             INSERT INTO clips (content, tag, pinned, created_at, updated_at, expires_at)
@@ -57,14 +58,20 @@ class ClipboardDB:
             (content, tag, now, now, expires_at),
         )
         self.conn.commit()
-        self.prune_old_unpinned()
+
+        # Batch pruning instead of running it on every copy
+        self._insert_count += 1
+        if self._insert_count >= PRUNE_EVERY_INSERTS:
+            self._insert_count = 0
+            self.prune_old_unpinned()
 
     def get_clips(
         self, search: str = "", tag_filter: str = "All"
     ) -> list[sqlite3.Row]:
-        self.purge_expired_secrets()
-        clauses = []
-        params: list = []
+        now = time.time()
+        # Filter expired secrets cheaply without doing a DELETE write on every read
+        clauses = ["(expires_at IS NULL OR expires_at > ?)"]
+        params: list = [now]
 
         if tag_filter == "Pinned":
             clauses.append("pinned = 1")
@@ -76,9 +83,9 @@ class ClipboardDB:
             clauses.append("content LIKE ?")
             params.append(f"%{search}%")
 
-        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        where = f"WHERE {' AND '.join(clauses)}"
         query = f"""
-            SELECT id, content, tag, pinned, created_at, updated_at, expires_at
+            SELECT id, substr(content, 1, 200) AS snippet, tag, pinned, expires_at
             FROM clips
             {where}
             ORDER BY pinned DESC, updated_at DESC
