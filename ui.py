@@ -1,125 +1,77 @@
-from PyQt5.QtCore import Qt, pyqtSignal
+import time
+from typing import Callable
+
+from PyQt5.QtCore import QEvent, Qt
+from PyQt5.QtGui import QColor, QCursor, QFont, QGuiApplication, QPixmap
 from PyQt5.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
     QListWidget,
     QListWidgetItem,
+    QPlainTextEdit,
     QPushButton,
     QVBoxLayout,
     QWidget,
 )
-from pathlib import Path
-from PyQt5.QtGui import QColor, QFont, QPixmap
-LOGO_PATH = Path(__file__).parent / "assets" / "logo.png"
 
 from db import ClipboardDB
+from paths import find_logo
 
-TAG_FILTERS = [
-    ("All", "all"),
-    ("Pinned", "pinned"),
-    ("URL", "url"),
-    ("SQL", "sql"),
-    ("Cmd", "command"),
-    ("Color", "color"),
-    ("JSON", "json"),
-    ("Secret", "sensitive"),
-]
+TAG_FILTERS = ["All", "Pinned", "URL", "SQL", "Cmd", "Color", "JSON", "Secret"]
+
+TAG_COLORS = {
+    "URL": "#5c7cfa",
+    "SQL": "#4dabf7",
+    "Cmd": "#69db7c",
+    "Color": "#f783ac",
+    "JSON": "#ffd43b",
+    "Secret": "#ff6b6b",
+    "Text": "#ced4da",
+}
 
 
 class ClipboardPopup(QWidget):
-    clip_selected = pyqtSignal(str)
-
-    def __init__(self, db: ClipboardDB):
+    def __init__(
+        self,
+        db: ClipboardDB,
+        on_copy: Callable[[str, str], None],
+    ) -> None:
         super().__init__()
         self.db = db
-        self.active_filter = "all"
+        self.on_copy = on_copy
+        self.active_filter = "All"
         self.filter_buttons: dict[str, QPushButton] = {}
+
+        self.setWindowTitle("CB-Save")
+        self.setWindowFlags(
+            Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint
+        )
+        self.setFixedSize(640, 520)
         self._build_ui()
+        self._apply_theme()
 
     def _build_ui(self) -> None:
-        self.setWindowTitle("CB-Save")
-        self.setWindowFlags(Qt.WindowStaysOnTopHint | Qt.FramelessWindowHint | Qt.Tool)
-        self.resize(620, 440)
-        self.setStyleSheet(
-            """
-            QWidget {
-                background-color: #16181d;
-                color: #e6e8ec;
-                font-family: "Segoe UI", sans-serif;
-                font-size: 13px;
-            }
-            QLineEdit {
-                background-color: #1f232b;
-                border: 1px solid #303642;
-                border-radius: 6px;
-                padding: 8px 10px;
-                font-size: 14px;
-            }
-            QLineEdit:focus {
-                border: 1px solid #5c7cfa;
-            }
-            QPushButton.chip {
-                background-color: #1f232b;
-                border: 1px solid #303642;
-                border-radius: 12px;
-                padding: 4px 10px;
-                font-size: 12px;
-                color: #b5bac4;
-            }
-            QPushButton.chip:checked {
-                background-color: #5c7cfa;
-                border-color: #5c7cfa;
-                color: #ffffff;
-                font-weight: 600;
-            }
-            QPushButton.action {
-                background-color: #1f232b;
-                border: 1px solid #303642;
-                border-radius: 6px;
-                padding: 5px 10px;
-                font-size: 12px;
-            }
-            QPushButton.action:hover {
-                background-color: #2b303a;
-            }
-            QListWidget {
-                background-color: #1b1e24;
-                border: 1px solid #2b303a;
-                border-radius: 6px;
-                outline: none;
-            }
-            QListWidget::item {
-                padding: 8px 10px;
-                border-bottom: 1px solid #232730;
-            }
-            QListWidget::item:selected {
-                background-color: #2c3547;
-                color: #ffffff;
-            }
-            """
-        )
-
         root = QVBoxLayout(self)
-        root.setContentsMargins(14, 14, 14, 12)
+        root.setContentsMargins(14, 14, 14, 14)
         root.setSpacing(10)
 
         # Header
         header = QHBoxLayout()
         header.setSpacing(10)
-
-        if LOGO_PATH.exists():
+        logo_path = find_logo()
+        if logo_path:
             logo_label = QLabel()
-            pixmap = QPixmap(str(LOGO_PATH)).scaled(
-                36, 36, Qt.KeepAspectRatio, Qt.SmoothTransformation
+            pixmap = QPixmap(str(logo_path)).scaled(
+                32, 32, Qt.KeepAspectRatio, Qt.SmoothTransformation
             )
             logo_label.setPixmap(pixmap)
-            logo_label.setFixedSize(36, 36)
+            logo_label.setFixedSize(32, 32)
             header.addWidget(logo_label)
 
         title = QLabel("CB-Save")
         title.setFont(QFont("Segoe UI", 12, QFont.Bold))
-        hint = QLabel("Enter: Copy  •  Esc: Hide  •  Ctrl+Alt+V")
+        hint = QLabel("Enter: Paste  •  Del: Delete  •  Ctrl+P: Pin  •  Esc: Hide")
         hint.setStyleSheet("color: #7e8594; font-size: 11px;")
 
         header.addWidget(title)
@@ -127,126 +79,243 @@ class ClipboardPopup(QWidget):
         header.addWidget(hint)
         root.addLayout(header)
 
-        # Search bar
+        # Search
         self.search_input = QLineEdit()
-        self.search_input.setPlaceholderText("Search clipboard history...")
+        self.search_input.setPlaceholderText("Search clipboard history... (Ctrl+1..8 filters)")
         self.search_input.textChanged.connect(self.refresh_list)
         root.addWidget(self.search_input)
 
-        # Filter chips
-        chips_layout = QHBoxLayout()
-        chips_layout.setSpacing(6)
-        for label, key in TAG_FILTERS:
-            btn = QPushButton(label)
+        # Filter pills
+        filter_row = QHBoxLayout()
+        filter_row.setSpacing(6)
+        for tag in TAG_FILTERS:
+            btn = QPushButton(tag)
             btn.setCheckable(True)
-            btn.setProperty("class", "chip")
-            btn.setStyleSheet(self.styleSheet())
-            btn.setChecked(key == "all")
-            btn.clicked.connect(lambda _, k=key: self._set_filter(k))
-            self.filter_buttons[key] = btn
-            chips_layout.addWidget(btn)
-        chips_layout.addStretch()
-        root.addLayout(chips_layout)
+            btn.setChecked(tag == "All")
+            btn.clicked.connect(lambda checked, t=tag: self.set_filter(t))
+            self.filter_buttons[tag] = btn
+            filter_row.addWidget(btn)
+        filter_row.addStretch()
+        root.addLayout(filter_row)
 
-        # History list
+        # Clip list
         self.list_widget = QListWidget()
-        self.list_widget.itemDoubleClicked.connect(self._select_current)
-        root.addWidget(self.list_widget)
+        self.list_widget.currentItemChanged.connect(self._update_preview)
+        self.list_widget.itemDoubleClicked.connect(lambda _: self._select_current())
+        root.addWidget(self.list_widget, stretch=1)
+
+        # Preview pane
+        self.preview = QPlainTextEdit()
+        self.preview.setReadOnly(True)
+        self.preview.setFixedHeight(78)
+        self.preview.setPlaceholderText("Select a clip to preview...")
+        root.addWidget(self.preview)
 
         # Action bar
-        footer = QHBoxLayout()
-        self.pin_btn = QPushButton("Pin / Unpin")
-        self.pin_btn.setProperty("class", "action")
-        self.pin_btn.clicked.connect(self._toggle_pin_selected)
+        actions = QHBoxLayout()
+        pin_btn = QPushButton("Pin / Unpin")
+        pin_btn.clicked.connect(self._toggle_pin_selected)
 
-        self.del_btn = QPushButton("Delete")
-        self.del_btn.setProperty("class", "action")
-        self.del_btn.clicked.connect(self._delete_selected)
+        del_btn = QPushButton("Delete")
+        del_btn.clicked.connect(lambda: self._delete_selected(force_pinned=False))
 
-        self.copy_btn = QPushButton("Copy Selected")
-        self.copy_btn.setProperty("class", "action")
-        self.copy_btn.clicked.connect(self._select_current)
+        clear_btn = QPushButton("Clear Unpinned")
+        clear_btn.clicked.connect(self._clear_unpinned)
 
-        footer.addWidget(self.pin_btn)
-        footer.addWidget(self.del_btn)
-        footer.addStretch()
-        footer.addWidget(self.copy_btn)
-        root.addLayout(footer)
+        copy_btn = QPushButton("Paste Selected")
+        copy_btn.setObjectName("primaryBtn")
+        copy_btn.clicked.connect(self._select_current)
 
-        self.refresh_list()
+        actions.addWidget(pin_btn)
+        actions.addWidget(del_btn)
+        actions.addWidget(clear_btn)
+        actions.addStretch()
+        actions.addWidget(copy_btn)
+        root.addLayout(actions)
 
-    def _set_filter(self, key: str) -> None:
-        self.active_filter = key
-        for k, btn in self.filter_buttons.items():
-            btn.setChecked(k == key)
+    def _apply_theme(self) -> None:
+        self.setStyleSheet(
+            """
+            QWidget {
+                background-color: #161822;
+                color: #e6e8f0;
+                font-family: 'Segoe UI', sans-serif;
+                font-size: 13px;
+            }
+            QLineEdit, QPlainTextEdit, QListWidget {
+                background-color: #1e2130;
+                border: 1px solid #2e3348;
+                border-radius: 6px;
+                padding: 6px 8px;
+            }
+            QLineEdit:focus {
+                border-color: #5c7cfa;
+            }
+            QListWidget::item {
+                padding: 6px 8px;
+                border-radius: 4px;
+            }
+            QListWidget::item:selected {
+                background-color: #2c3556;
+            }
+            QPushButton {
+                background-color: #25293a;
+                border: 1px solid #323850;
+                border-radius: 6px;
+                padding: 4px 10px;
+                font-size: 12px;
+            }
+            QPushButton:hover {
+                background-color: #30364d;
+            }
+            QPushButton:checked, QPushButton#primaryBtn {
+                background-color: #5c7cfa;
+                border-color: #5c7cfa;
+                color: #ffffff;
+            }
+            """
+        )
+
+    def set_filter(self, tag: str) -> None:
+        self.active_filter = tag
+        for t, btn in self.filter_buttons.items():
+            btn.setChecked(t == tag)
         self.refresh_list()
 
     def refresh_list(self) -> None:
-        self.db.clear_expired_sensitive(minutes=10)
-        rows = self.db.search(self.search_input.text(), self.active_filter)
+        current_row = self.list_widget.currentRow()
         self.list_widget.clear()
+        now = time.time()
+        rows = self.db.get_clips(
+            search=self.search_input.text().strip(),
+            tag_filter=self.active_filter,
+        )
 
         for row in rows:
-            preview = row["content"].replace("\n", " ").replace("\r", "").strip()
-            if row["is_sensitive"]:
-                preview = "•" * min(len(preview), 20) + "  (hidden secret)"
-            elif len(preview) > 85:
-                preview = preview[:82] + "..."
+            tag = row["tag"]
+            pin_prefix = "★ " if row["pinned"] else ""
+            if tag == "Secret":
+                remaining = max(0, int((row["expires_at"] or now) - now))
+                mins = max(1, (remaining + 59) // 60)
+                preview_text = f"••••••••••••  (expires in {mins}m)"
+            else:
+                single_line = " ".join(row["content"].splitlines()).strip()
+                preview_text = single_line[:95] + ("…" if len(single_line) > 95 else "")
 
-            pin_prefix = "★ " if row["is_pinned"] else ""
-            item = QListWidgetItem(f"{pin_prefix}[{row['tag'].upper()}]  {preview}")
-            item.setData(Qt.UserRole, (row["id"], row["content"]))
-            if row["is_sensitive"]:
-                item.setForeground(QColor("#f59f00"))
+            item = QListWidgetItem(f"{pin_prefix}[{tag}]  {preview_text}")
+            item.setForeground(QColor(TAG_COLORS.get(tag, "#ced4da")))
+            item.setData(Qt.UserRole, (row["id"], tag, bool(row["pinned"]), row["content"]))
+            if tag != "Secret":
+                item.setToolTip(row["content"][:1000])
             self.list_widget.addItem(item)
 
         if self.list_widget.count() > 0:
-            self.list_widget.setCurrentRow(0)
+            target = max(0, min(current_row, self.list_widget.count() - 1))
+            self.list_widget.setCurrentRow(target)
+        else:
+            self.preview.clear()
+
+    def _update_preview(self, current: QListWidgetItem | None) -> None:
+        if not current:
+            self.preview.clear()
+            return
+        _, tag, _, content = current.data(Qt.UserRole)
+        if tag == "Secret":
+            self.preview.setPlainText("[Hidden secret — press Enter to paste]")
+        else:
+            self.preview.setPlainText(content[:3000])
 
     def _select_current(self) -> None:
         item = self.list_widget.currentItem()
         if not item:
             return
-        _, content = item.data(Qt.UserRole)
-        self.clip_selected.emit(content)
+        clip_id, tag, _, _ = item.data(Qt.UserRole)
+        result = self.db.get_content(clip_id)
+        if not result:
+            self.refresh_list()
+            return
+        content, tag = result
         self.hide()
+        self.on_copy(content, tag)
 
     def _toggle_pin_selected(self) -> None:
         item = self.list_widget.currentItem()
         if not item:
             return
-        clip_id, _ = item.data(Qt.UserRole)
+        clip_id, _, _, _ = item.data(Qt.UserRole)
         self.db.toggle_pin(clip_id)
         self.refresh_list()
 
-    def _delete_selected(self) -> None:
+    def _delete_selected(self, force_pinned: bool = False) -> None:
         item = self.list_widget.currentItem()
         if not item:
             return
-        clip_id, _ = item.data(Qt.UserRole)
-        self.db.delete_clip(clip_id)
+        row = self.list_widget.currentRow()
+        clip_id, _, _, _ = item.data(Qt.UserRole)
+        deleted = self.db.delete_clip(clip_id, force_pinned=force_pinned)
+        if not deleted:
+            return  # Pinned clip protected; use Shift+Delete to force
+        self.refresh_list()
+        if self.list_widget.count() > 0:
+            self.list_widget.setCurrentRow(min(row, self.list_widget.count() - 1))
+
+    def _clear_unpinned(self) -> None:
+        self.db.clear_unpinned()
         self.refresh_list()
 
-    def keyPressEvent(self, event) -> None:
-        if event.key() == Qt.Key_Escape:
+    def show_and_focus(self) -> None:
+        self.refresh_list()
+        # Cursor-aware monitor placement
+        cursor_pos = QCursor.pos()
+        screen = QGuiApplication.screenAt(cursor_pos) or QGuiApplication.primaryScreen()
+        geo = screen.availableGeometry()
+        x = geo.x() + (geo.width() - self.width()) // 2
+        y = geo.y() + (geo.height() - self.height()) // 3
+        self.move(x, y)
+
+        self.show()
+        self.raise_()
+        self.activateWindow()
+        self.search_input.setFocus(Qt.ActiveWindowFocusReason)
+        self.search_input.selectAll()
+
+    def changeEvent(self, event) -> None:
+        if event.type() == QEvent.ActivationChange and not self.isActiveWindow():
             self.hide()
-        elif event.key() in (Qt.Key_Return, Qt.Key_Enter):
+        super().changeEvent(event)
+
+    def keyPressEvent(self, event) -> None:
+        key = event.key()
+        mods = event.modifiers()
+
+        if key == Qt.Key_Escape:
+            if self.search_input.text():
+                self.search_input.clear()
+            else:
+                self.hide()
+        elif key in (Qt.Key_Return, Qt.Key_Enter):
             self._select_current()
-        elif event.key() == Qt.Key_Down and self.search_input.hasFocus():
+        elif key == Qt.Key_P and (mods & Qt.ControlModifier):
+            self._toggle_pin_selected()
+        elif Qt.Key_1 <= key <= Qt.Key_8 and (mods & Qt.ControlModifier):
+            idx = key - Qt.Key_1
+            if idx < len(TAG_FILTERS):
+                self.set_filter(TAG_FILTERS[idx])
+        elif key == Qt.Key_Delete and (mods & Qt.ControlModifier) and (mods & Qt.ShiftModifier):
+            self._clear_unpinned()
+        elif key == Qt.Key_Delete and (
+            not self.search_input.hasFocus()
+            or not self.search_input.text()
+            or (mods & Qt.ShiftModifier)
+        ):
+            self._delete_selected(force_pinned=bool(mods & Qt.ShiftModifier))
+        elif key == Qt.Key_Down and self.search_input.hasFocus():
             row = self.list_widget.currentRow()
             if row < self.list_widget.count() - 1:
                 self.list_widget.setCurrentRow(row + 1)
-        elif event.key() == Qt.Key_Up and self.search_input.hasFocus():
+        elif key == Qt.Key_Up and self.search_input.hasFocus():
             row = self.list_widget.currentRow()
             if row > 0:
                 self.list_widget.setCurrentRow(row - 1)
         else:
             super().keyPressEvent(event)
-
-    def show_and_focus(self) -> None:
-        self.refresh_list()
-        self.show()
-        self.raise_()
-        self.activateWindow()
-        self.search_input.setFocus()
-        self.search_input.selectAll()

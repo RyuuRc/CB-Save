@@ -1,59 +1,76 @@
 import sys
-from PyQt5.QtCore import QObject, QTimer, pyqtSignal
-from PyQt5.QtWidgets import QAction, QApplication, QMenu, QStyle, QSystemTrayIcon
+
 from pynput import keyboard
-
-from pathlib import Path
+from PyQt5.QtCore import QDir, QLockFile, QObject, QTimer, pyqtSignal
 from PyQt5.QtGui import QIcon
-
-LOGO_Path = Path(__file__).parent / "assets" / "logo.png"
+from PyQt5.QtWidgets import QAction, QApplication, QMenu, QStyle, QSystemTrayIcon
 
 from db import ClipboardDB
-from tagger import classify_text
+from paths import find_logo
+from tagger import classify
 from ui import ClipboardPopup
+
+MAX_CLIP_BYTES = 512 * 1024  # 512 KB cap
+SECRET_CLIPBOARD_CLEAR_MS = 20_000  # Clear clipboard 20s after pasting a Secret
+EXCLUDE_FORMAT = "ExcludeClipboardContentFromMonitorProcessing"
 
 
 class HotkeyBridge(QObject):
-    toggle_requested = pyqtSignal()
+    triggered = pyqtSignal()
 
 
 class CBSave:
     def __init__(self) -> None:
         self.app = QApplication(sys.argv)
-        self.icon = QIcon(str(LOGO_Path)) if LOGO_Path.exists() else self.app.style().standardIcon(QStyle.SP_FileDialogContentsView)
-        self.app.setWindowIcon(self.icon)
         self.app.setQuitOnLastWindowClosed(False)
 
+        # Single-instance lock
+        self._lock = QLockFile(QDir.tempPath() + "/cb_save.lock")
+        if not self._lock.tryLock(100):
+            sys.exit(0)
+
+        # Icon setup
+        logo_path = find_logo()
+        self.icon = (
+            QIcon(str(logo_path))
+            if logo_path
+            else self.app.style().standardIcon(QStyle.SP_FileDialogContentsView)
+        )
+        self.app.setWindowIcon(self.icon)
+
+        # Core state
         self.db = ClipboardDB()
-        self.db.clear_old_unpinned(days=30)
+        self._suppress_text: str | None = None
+        self._kb_controller = keyboard.Controller()
 
-        self.clipboard = self.app.clipboard()
-        self._ignore_next_change = False
+        # UI
+        self.popup = ClipboardPopup(db=self.db, on_copy=self.copy_and_paste)
 
-        self.popup = ClipboardPopup(self.db)
-        self.popup.clip_selected.connect(self._copy_to_clipboard)
-
+        # Thread-safe hotkey bridge
         self.bridge = HotkeyBridge()
-        self.bridge.toggle_requested.connect(self.toggle_popup)
+        self.bridge.triggered.connect(self.toggle_popup)
+        self._hotkeys = keyboard.GlobalHotKeys({"<ctrl>+<alt>+v": self.bridge.triggered.emit})
+        self._hotkeys.start()
 
+        # Clipboard watcher
+        self.clipboard = self.app.clipboard()
         self.clipboard.dataChanged.connect(self._on_clipboard_changed)
 
-        self._setup_tray()
-        self._setup_hotkey()
+        # Active secret expiry timer (every 60s)
+        self._purge_timer = QTimer(self.app)
+        self._purge_timer.timeout.connect(self.db.purge_expired_secrets)
+        self._purge_timer.start(60_000)
 
-        # Sweep expired secrets every 60 seconds
-        self.cleanup_timer = QTimer()
-        self.cleanup_timer.timeout.connect(lambda: self.db.clear_expired_sensitive(10))
-        self.cleanup_timer.start(60_000)
+        self._setup_tray()
 
     def _setup_tray(self) -> None:
         self.tray = QSystemTrayIcon(self.icon, self.app)
         self.tray.setToolTip("CB-Save (Ctrl+Alt+V)")
 
         menu = QMenu()
-        open_action = QAction("Open History (Ctrl+Alt+V)", self.app)
+        open_action = QAction("Open CB-Save (Ctrl+Alt+V)", menu)
         open_action.triggered.connect(self.popup.show_and_focus)
-        quit_action = QAction("Quit", self.app)
+        quit_action = QAction("Quit", menu)
         quit_action.triggered.connect(self.quit)
 
         menu.addAction(open_action)
@@ -61,37 +78,12 @@ class CBSave:
         menu.addAction(quit_action)
 
         self.tray.setContextMenu(menu)
-        self.tray.activated.connect(self._on_tray_activated)
-        self.tray.show()
-
-    def _setup_hotkey(self) -> None:
-        self.hotkey_listener = keyboard.GlobalHotKeys(
-            {"<ctrl>+<alt>+v": self.bridge.toggle_requested.emit}
+        self.tray.activated.connect(
+            lambda reason: self.toggle_popup()
+            if reason == QSystemTrayIcon.Trigger
+            else None
         )
-        self.hotkey_listener.start()
-
-    def _on_tray_activated(self, reason) -> None:
-        if reason == QSystemTrayIcon.Trigger:
-            self.toggle_popup()
-
-    def _on_clipboard_changed(self) -> None:
-        if self._ignore_next_change:
-            self._ignore_next_change = False
-            return
-
-        text = self.clipboard.text()
-        if not text or not text.strip():
-            return
-
-        tag, is_sensitive = classify_text(text)
-        self.db.add_clip(text, tag, is_sensitive)
-
-        if self.popup.isVisible():
-            self.popup.refresh_list()
-
-    def _copy_to_clipboard(self, content: str) -> None:
-        self._ignore_next_change = True
-        self.clipboard.setText(content)
+        self.tray.show()
 
     def toggle_popup(self) -> None:
         if self.popup.isVisible():
@@ -99,13 +91,55 @@ class CBSave:
         else:
             self.popup.show_and_focus()
 
+    def _on_clipboard_changed(self) -> None:
+        mime = self.clipboard.mimeData()
+        if not mime or mime.hasFormat(EXCLUDE_FORMAT):
+            return
+        if not mime.hasText():
+            return
+
+        text = mime.text()
+        if not text or not text.strip():
+            return
+        if text == self._suppress_text:
+            self._suppress_text = None
+            return
+        if len(text.encode("utf-8", errors="ignore")) > MAX_CLIP_BYTES:
+            return
+
+        tag = classify(text)
+        self.db.add_clip(text, tag)
+
+    def copy_and_paste(self, content: str, tag: str) -> None:
+        self._suppress_text = content
+        self.clipboard.setText(content)
+
+        # Brief delay so Windows returns focus to the previous window
+        QTimer.singleShot(80, self._send_paste)
+
+        if tag == "Secret":
+            QTimer.singleShot(
+                SECRET_CLIPBOARD_CLEAR_MS,
+                lambda c=content: self._clear_clipboard_if_matches(c),
+            )
+
+    def _send_paste(self) -> None:
+        with self._kb_controller.pressed(keyboard.Key.ctrl):
+            self._kb_controller.press("v")
+            self._kb_controller.release("v")
+
+    def _clear_clipboard_if_matches(self, expected: str) -> None:
+        if self.clipboard.text() == expected:
+            self._suppress_text = ""
+            self.clipboard.clear()
+
     def quit(self) -> None:
-        self.hotkey_listener.stop()
+        self._hotkeys.stop()
         self.db.close()
+        self._lock.unlock()
         self.app.quit()
 
     def run(self) -> int:
-        # Show once on launch so you know it's running
         self.popup.show_and_focus()
         return self.app.exec_()
 
