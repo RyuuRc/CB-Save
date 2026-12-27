@@ -1,5 +1,4 @@
 from PyQt5.QtCore import Qt, pyqtSignal
-from PyQt5.QtGui import QColor, QFont
 from PyQt5.QtWidgets import (
     QHBoxLayout,
     QLabel,
@@ -10,6 +9,9 @@ from PyQt5.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+from pathlib import Path
+from PyQt5.QtGui import QColor, QFont, QPixmap
+LOGO_PATH = Path(__file__).parent / "assets" / "logo.png"
 
 from db import ClipboardDB
 
@@ -104,10 +106,22 @@ class ClipboardPopup(QWidget):
 
         # Header
         header = QHBoxLayout()
+        header.setSpacing(10)
+
+        if LOGO_PATH.exists():
+            logo_label = QLabel()
+            pixmap = QPixmap(str(LOGO_PATH)).scaled(
+                36, 36, Qt.KeepAspectRatio, Qt.SmoothTransformation
+            )
+            logo_label.setPixmap(pixmap)
+            logo_label.setFixedSize(36, 36)
+            header.addWidget(logo_label)
+
         title = QLabel("CB-Save")
-        title.setFont(QFont("Segoe UI", 11, QFont.Bold))
-        hint = QLabel("Enter: Copy  •  Esc: Hide")
+        title.setFont(QFont("Segoe UI", 12, QFont.Bold))
+        hint = QLabel("Enter: Copy  •  Esc: Hide  •  Ctrl+Alt+V")
         hint.setStyleSheet("color: #7e8594; font-size: 11px;")
+
         header.addWidget(title)
         header.addStretch()
         header.addWidget(hint)

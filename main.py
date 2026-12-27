@@ -3,6 +3,11 @@ from PyQt5.QtCore import QObject, QTimer, pyqtSignal
 from PyQt5.QtWidgets import QAction, QApplication, QMenu, QStyle, QSystemTrayIcon
 from pynput import keyboard
 
+from pathlib import Path
+from PyQt5.QtGui import QIcon
+
+LOGO_Path = Path(__file__).parent / "assets" / "logo.png"
+
 from db import ClipboardDB
 from tagger import classify_text
 from ui import ClipboardPopup
@@ -15,6 +20,8 @@ class HotkeyBridge(QObject):
 class CBSave:
     def __init__(self) -> None:
         self.app = QApplication(sys.argv)
+        self.icon = QIcon(str(LOGO_Path)) if LOGO_Path.exists() else self.app.style().standardIcon(QStyle.SP_FileDialogContentsView)
+        self.app.setWindowIcon(self.icon)
         self.app.setQuitOnLastWindowClosed(False)
 
         self.db = ClipboardDB()
@@ -40,8 +47,7 @@ class CBSave:
         self.cleanup_timer.start(60_000)
 
     def _setup_tray(self) -> None:
-        icon = self.app.style().standardIcon(QStyle.SP_FileDialogContentsView)
-        self.tray = QSystemTrayIcon(icon, self.app)
+        self.tray = QSystemTrayIcon(self.icon, self.app)
         self.tray.setToolTip("CB-Save (Ctrl+Alt+V)")
 
         menu = QMenu()
