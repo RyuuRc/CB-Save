@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="assets/logo.jpeg" alt="CB-Save Logo" width="96" />
+<img src="assets/logo.png" alt="CB-Save Logo" width="96" />
 
 # CB-Save
 
