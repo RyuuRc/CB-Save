@@ -107,7 +107,8 @@ class CBSave:
         if len(text.encode("utf-8", errors="ignore")) > MAX_CLIP_BYTES:
             return
 
-        tag = classify(text)
+        result = classify(text)
+        tag = result[0] if isinstance(result, tuple) else result
         self.db.add_clip(text, tag)
 
     def copy_and_paste(self, content: str, tag: str) -> None:
